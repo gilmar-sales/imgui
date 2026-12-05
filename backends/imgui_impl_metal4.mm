@@ -19,6 +19,9 @@
 
 // CHANGELOG
 // (minor and older changes stripped away, please see git history for details)
+//  2026-11-16: Worked around rendering artifacts by aligning 16-bit index buffer addresses to 4 bytes. / Fixed vertex/index buffers being reused by a later draw in the same frame. (#9622, #9625) / Remove the residency set from the command queue on shutdown so the queue can be reused.
+//  2026-10-06: Added support for render passes with multiple color attachments: we render to the first one and leave the others untouched. (#9574)
+//  2026-09-07: Round framebuffer dimensions to the nearest integer instead of truncating them. (#9538, 9515, #8628)
 //  2026-07-07: Metal 4: Added metal-cpp support. (#9461)
 //  2026-07-02: Metal 4: Added new Metal 4 backend implementation. (#9458)
 
@@ -34,28 +37,32 @@
 
 #pragma mark - Support classes and structs
 
+#define MEMALIGN(_SIZE,_ALIGN) (((_SIZE) + ((_ALIGN) - 1)) & ~((_ALIGN) - 1))
+
 struct ImGui_Metal4_ConstantData
 {
     float ModelViewProjectionMatrix[4][4];
 };
 
-@interface MetalBuffer : NSObject
+@interface Metal4Buffer : NSObject
 @property (nonatomic, strong) id<MTLBuffer> buffer;
 @property (nonatomic, assign) double        lastReuseTime;
 - (instancetype)initWithBuffer:(id<MTLBuffer>)buffer;
 @end
 
+#define IMGUI_IMPL_METAL_MAX_COLOR_ATTACHMENTS  8   // Metal's limit (see Metal Feature Set Tables). Not configurable.
+
 // An object that encapsulates the data necessary to uniquely identify a
 // render pipeline state. These are used as cache keys.
-@interface FramebufferDescriptor : NSObject<NSCopying>
+@interface Metal4FramebufferDescriptor : NSObject<NSCopying>
 @property (nonatomic, assign) unsigned long  sampleCount;
-@property (nonatomic, assign) MTLPixelFormat colorPixelFormat;
 @property (nonatomic, assign) MTLPixelFormat depthPixelFormat;
 @property (nonatomic, assign) MTLPixelFormat stencilPixelFormat;
 - (instancetype)initWithRenderPassDescriptor:(MTL4RenderPassDescriptor*)renderPassDescriptor;
+- (MTLPixelFormat)colorPixelFormatAtIndex:(NSUInteger)index;
 @end
 
-@interface MetalTexture : NSObject
+@interface Metal4Texture : NSObject
 @property (nonatomic, strong) id<MTLTexture> metalTexture;
 - (instancetype)initWithTexture:(id<MTLTexture>)metalTexture;
 @end
@@ -63,7 +70,7 @@ struct ImGui_Metal4_ConstantData
 // A singleton that stores long-lived objects that are needed by the Metal
 // renderer backend. Stores the render pipeline state cache and the default
 // font texture, and manages the reusable buffer cache.
-@interface MetalContext : NSObject
+@interface Metal4Context : NSObject
 @property (nonatomic, strong) id<MTLDevice>                 device;
 @property (nonatomic, strong) id<MTL4CommandQueue>          commandQueue;
 @property (nonatomic, strong) id<MTLDepthStencilState>      depthStencilState;
@@ -71,24 +78,25 @@ struct ImGui_Metal4_ConstantData
 @property (nonatomic, strong) id<MTLSamplerState>           samplerStateLinear;
 @property (nonatomic, strong) id<MTLSamplerState>           samplerStateNearest;
 @property (nonatomic, strong) id<MTLResidencySet>           residencySet;
-@property (nonatomic, strong) FramebufferDescriptor*        framebufferDescriptor;
+@property (nonatomic, strong) Metal4FramebufferDescriptor*  framebufferDescriptor;
 @property (nonatomic, strong) NSMutableDictionary*          renderPipelineStateCache;
 @property (nonatomic, assign) NSUInteger                    framesInFlight;
 @property (nonatomic, assign) NSUInteger                    currentFrameSlot;
 @property (nonatomic, strong) NSArray<id<MTLBuffer>>*       constantBuffers;
 @property (nonatomic, assign) ImGui_Metal4_ConstantData**   constantBufferContentsArray;
-@property (nonatomic, strong) NSMutableArray<NSMutableArray<MetalBuffer*>*>* bufferCaches;
+@property (nonatomic, strong) NSMutableArray<NSMutableArray<Metal4Buffer*>*>* bufferCaches;
+@property (nonatomic, strong) NSMutableArray<NSMutableArray<Metal4Buffer*>*>* buffersInFlight; // per frame slot: buffers used since its last NewFrame(), may still be read by the GPU
 @property (nonatomic, strong) NSObject*                     bufferCacheLock;
 @property (nonatomic, assign) double                        lastBufferCachePurge;
 - (id<MTLBuffer>)currentConstantBuffer;
 - (ImGui_Metal4_ConstantData*)currentConstantBufferContents;
-- (MetalBuffer*)dequeueReusableBufferOfLength:(NSUInteger)length device:(id<MTLDevice>)device;
-- (id<MTLRenderPipelineState>)renderPipelineStateForFramebufferDescriptor:(FramebufferDescriptor*)descriptor device:(id<MTLDevice>)device;
+- (Metal4Buffer*)dequeueReusableBufferOfLength:(NSUInteger)length device:(id<MTLDevice>)device;
+- (id<MTLRenderPipelineState>)renderPipelineStateForFramebufferDescriptor:(Metal4FramebufferDescriptor*)descriptor device:(id<MTLDevice>)device;
 @end
 
 struct ImGui_ImplMetal4_Data
 {
-    MetalContext*                SharedMetalContext;
+    Metal4Context*               SharedMetalContext;
     id<MTL4RenderCommandEncoder> RenderCommandEncoder;
 
     ImGui_ImplMetal4_Data()       { memset((void*)this, 0, sizeof(*this)); }
@@ -122,7 +130,7 @@ void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data,
                                    (__bridge id<MTL4RenderCommandEncoder>)(commandEncoder));
 }
 
-bool ImGui_ImplMetal_CreateDeviceObjects(MTL::Device* device)
+bool ImGui_ImplMetal4_CreateDeviceObjects(MTL::Device* device)
 {
     return ImGui_ImplMetal4_CreateDeviceObjects((__bridge id<MTLDevice>)(device));
 }
@@ -135,20 +143,27 @@ void ImGui_ImplMetal4_NewFrame(MTL4RenderPassDescriptor* renderPassDescriptor, i
 {
     ImGui_ImplMetal4_Data* bd = ImGui_ImplMetal4_GetBackendData();
     IM_ASSERT(bd != nil && "Context or backend not initialized! Did you call ImGui_ImplMetal4_Init()?");
-    IM_ASSERT(frameInFlightIndex < bd->SharedMetalContext.framesInFlight && "frameInFlightIndex out of range! See framesInFlight passed to ImGui_ImplMetal4_Init().");
+    IM_ASSERT(frameInFlightIndex < (int)bd->SharedMetalContext.framesInFlight && "frameInFlightIndex out of range! See framesInFlight passed to ImGui_ImplMetal4_Init().");
 #ifdef IMGUI_IMPL_METAL_CPP
-    bd->SharedMetalContext.framebufferDescriptor = [[[FramebufferDescriptor alloc] initWithRenderPassDescriptor:renderPassDescriptor]autorelease];
+    bd->SharedMetalContext.framebufferDescriptor = [[[Metal4FramebufferDescriptor alloc] initWithRenderPassDescriptor:renderPassDescriptor]autorelease];
 #else
-    bd->SharedMetalContext.framebufferDescriptor = [[FramebufferDescriptor alloc] initWithRenderPassDescriptor:renderPassDescriptor];
+    bd->SharedMetalContext.framebufferDescriptor = [[Metal4FramebufferDescriptor alloc] initWithRenderPassDescriptor:renderPassDescriptor];
 #endif
     bd->SharedMetalContext.currentFrameSlot = (NSUInteger)frameInFlightIndex;
     if (bd->SharedMetalContext.depthStencilState == nil)
         ImGui_ImplMetal4_CreateDeviceObjects(bd->SharedMetalContext.device);
+
+    // The application has finished GPU work for this slot before reusing it.
+    @synchronized(bd->SharedMetalContext.bufferCacheLock)
+    {
+        [bd->SharedMetalContext.bufferCaches[frameInFlightIndex] addObjectsFromArray:bd->SharedMetalContext.buffersInFlight[frameInFlightIndex]];
+        [bd->SharedMetalContext.buffersInFlight[frameInFlightIndex] removeAllObjects];
+    }
 }
 
 static void ImGui_ImplMetal4_SetupRenderState(ImDrawData* draw_data, id<MTL4CommandBuffer> commandBuffer,
     id<MTL4RenderCommandEncoder> commandEncoder, id<MTLRenderPipelineState> renderPipelineState,
-    MetalBuffer* vertexBuffer, size_t vertexBufferOffset)
+    Metal4Buffer* vertexBuffer, size_t vertexBufferOffset)
 {
     IM_UNUSED(commandBuffer);
     ImGui_ImplMetal4_Data* bd = ImGui_ImplMetal4_GetBackendData();
@@ -162,8 +177,8 @@ static void ImGui_ImplMetal4_SetupRenderState(ImDrawData* draw_data, id<MTL4Comm
     {
         .originX = 0.0,
         .originY = 0.0,
-        .width = (double)(draw_data->DisplaySize.x * draw_data->FramebufferScale.x),
-        .height = (double)(draw_data->DisplaySize.y * draw_data->FramebufferScale.y),
+        .width = (double)(int)(draw_data->DisplaySize.x * draw_data->FramebufferScale.x + 0.5f),
+        .height = (double)(int)(draw_data->DisplaySize.y * draw_data->FramebufferScale.y + 0.5f),
         .znear = 0.0,
         .zfar = 1.0
     };
@@ -200,11 +215,11 @@ static void ImGui_ImplMetal4_DrawCallback_SetSamplerNearest(const ImDrawList*, c
 void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data, id<MTL4CommandBuffer> commandBuffer, id<MTL4RenderCommandEncoder> commandEncoder)
 {
     ImGui_ImplMetal4_Data* bd = ImGui_ImplMetal4_GetBackendData();
-    MetalContext* ctx = bd->SharedMetalContext;
+    Metal4Context* ctx = bd->SharedMetalContext;
 
     // Avoid rendering when minimized, scale coordinates for retina displays (screen coordinates != framebuffer coordinates)
-    int fb_width = (int)(draw_data->DisplaySize.x * draw_data->FramebufferScale.x);
-    int fb_height = (int)(draw_data->DisplaySize.y * draw_data->FramebufferScale.y);
+    int fb_width = (int)(draw_data->DisplaySize.x * draw_data->FramebufferScale.x + 0.5f);
+    int fb_height = (int)(draw_data->DisplaySize.y * draw_data->FramebufferScale.y + 0.5f);
     if (fb_width <= 0 || fb_height <= 0 || draw_data->CmdLists.Size == 0)
         return;
 
@@ -229,8 +244,18 @@ void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data, id<MTL4CommandBuffer
 
     size_t vertexBufferLength = (size_t)draw_data->TotalVtxCount * sizeof(ImDrawVert);
     size_t indexBufferLength = (size_t)draw_data->TotalIdxCount * sizeof(ImDrawIdx);
-    MetalBuffer* vertexBuffer = [ctx dequeueReusableBufferOfLength:vertexBufferLength device:commandBuffer.device];
-    MetalBuffer* indexBuffer = [ctx dequeueReusableBufferOfLength:indexBufferLength device:commandBuffer.device];
+    // Work around Metal 4 corrupting draws whose 16-bit index buffer address is only 2-byte aligned.
+    // Pack each draw at a 4-byte boundary, with at most one padding index per draw.
+    if (sizeof(ImDrawIdx) == 2)
+    {
+        indexBufferLength = 0;
+        for (const ImDrawList* draw_list : draw_data->CmdLists)
+            for (const ImDrawCmd& cmd : draw_list->CmdBuffer)
+                if (cmd.UserCallback == nullptr)
+                    indexBufferLength += MEMALIGN((size_t)cmd.ElemCount * sizeof(ImDrawIdx), 4);
+    }
+    Metal4Buffer* vertexBuffer = [ctx dequeueReusableBufferOfLength:vertexBufferLength device:commandBuffer.device];
+    Metal4Buffer* indexBuffer = [ctx dequeueReusableBufferOfLength:indexBufferLength device:commandBuffer.device];
 
     bd->RenderCommandEncoder = commandEncoder;
     ImGui_ImplMetal4_SetupRenderState(draw_data, commandBuffer, commandEncoder, renderPipelineState, vertexBuffer, 0);
@@ -245,7 +270,8 @@ void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data, id<MTL4CommandBuffer
     for (const ImDrawList* draw_list : draw_data->CmdLists)
     {
         memcpy((char*)vertexBuffer.buffer.contents + vertexBufferOffset, draw_list->VtxBuffer.Data, (size_t)draw_list->VtxBuffer.Size * sizeof(ImDrawVert));
-        memcpy((char*)indexBuffer.buffer.contents + indexBufferOffset, draw_list->IdxBuffer.Data, (size_t)draw_list->IdxBuffer.Size * sizeof(ImDrawIdx));
+        if (sizeof(ImDrawIdx) == 4)
+            memcpy((char*)indexBuffer.buffer.contents + indexBufferOffset, draw_list->IdxBuffer.Data, (size_t)draw_list->IdxBuffer.Size * sizeof(ImDrawIdx));
 
         for (int cmd_i = 0; cmd_i < draw_list->CmdBuffer.Size; cmd_i++)
         {
@@ -279,8 +305,8 @@ void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data, id<MTL4CommandBuffer
                 {
                     .x = NSUInteger(clip_min.x),
                     .y = NSUInteger(clip_min.y),
-                    .width = NSUInteger(clip_max.x - clip_min.x),
-                    .height = NSUInteger(clip_max.y - clip_min.y)
+                    .width = NSUInteger(clip_max.x) - NSUInteger(clip_min.x),
+                    .height = NSUInteger(clip_max.y) - NSUInteger(clip_min.y)
                 };
                 [commandEncoder setScissorRect:scissorRect];
 
@@ -296,22 +322,31 @@ void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data, id<MTL4CommandBuffer
                 [bd->SharedMetalContext.argumentTable setAddress:(vertexBuffer.buffer.gpuAddress + vertexBufferOffset + (pcmd->VtxOffset * sizeof(ImDrawVert))) attributeStride:sizeof(ImDrawVert) atIndex:0];
 
                 size_t indexBufferCmdOffset = indexBufferOffset + (pcmd->IdxOffset * sizeof(ImDrawIdx));
+                size_t indexBufferCmdLength = (size_t)pcmd->ElemCount * sizeof(ImDrawIdx);
+                if (sizeof(ImDrawIdx) == 2)
+                {
+                    indexBufferCmdOffset = indexBufferOffset;
+                    memcpy((char*)indexBuffer.buffer.contents + indexBufferCmdOffset, draw_list->IdxBuffer.Data + pcmd->IdxOffset, indexBufferCmdLength);
+                    indexBufferOffset += MEMALIGN(indexBufferCmdLength, 4);
+                }
                 [commandEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                    indexCount:pcmd->ElemCount
                                     indexType:sizeof(ImDrawIdx) == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
                                   indexBuffer:indexBuffer.buffer.gpuAddress + indexBufferCmdOffset
-                            indexBufferLength:indexBuffer.buffer.length - indexBufferCmdOffset];
+                            indexBufferLength:indexBufferCmdLength];
             }
         }
 
         vertexBufferOffset += (size_t)draw_list->VtxBuffer.Size * sizeof(ImDrawVert);
-        indexBufferOffset += (size_t)draw_list->IdxBuffer.Size * sizeof(ImDrawIdx);
+        if (sizeof(ImDrawIdx) == 4)
+            indexBufferOffset += (size_t)draw_list->IdxBuffer.Size * sizeof(ImDrawIdx);
     }
 
-    MetalContext* sharedMetalContext = bd->SharedMetalContext;
+    Metal4Context* sharedMetalContext = bd->SharedMetalContext;
     @synchronized(sharedMetalContext.bufferCacheLock)
     {
-        NSMutableArray<MetalBuffer*>* slotCache = sharedMetalContext.bufferCaches[sharedMetalContext.currentFrameSlot];
+        // Keep these buffers alive and out of the cache until the next NewFrame() for this slot.
+        NSMutableArray<Metal4Buffer*>* slotCache = sharedMetalContext.buffersInFlight[sharedMetalContext.currentFrameSlot];
         [slotCache addObject:vertexBuffer];
         [slotCache addObject:indexBuffer];
     }
@@ -323,7 +358,7 @@ void ImGui_ImplMetal4_RenderDrawData(ImDrawData* draw_data, id<MTL4CommandBuffer
 
 static void ImGui_ImplMetal4_DestroyTexture(ImTextureData* tex)
 {
-    if (MetalTexture* backend_tex = (__bridge_transfer MetalTexture*)(tex->BackendUserData))
+    if (Metal4Texture* backend_tex = (__bridge_transfer Metal4Texture*)(tex->BackendUserData))
     {
         IM_ASSERT(backend_tex.metalTexture == (__bridge id<MTLTexture>)(void*)(intptr_t)tex->TexID);
         backend_tex.metalTexture = nil;
@@ -359,7 +394,7 @@ void ImGui_ImplMetal4_UpdateTexture(ImTextureData* tex)
         id <MTLTexture> texture = [bd->SharedMetalContext.device newTextureWithDescriptor:textureDescriptor];
         [bd->SharedMetalContext.residencySet addAllocation:texture];
         [texture replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)tex->Width, (NSUInteger)tex->Height) mipmapLevel:0 withBytes:tex->Pixels bytesPerRow:(NSUInteger)tex->Width * 4];
-        MetalTexture* backend_tex = [[MetalTexture alloc] initWithTexture:texture];
+        Metal4Texture* backend_tex = [[Metal4Texture alloc] initWithTexture:texture];
 
         // Store identifiers
         tex->SetTexID((ImTextureID)(intptr_t)texture);
@@ -370,7 +405,7 @@ void ImGui_ImplMetal4_UpdateTexture(ImTextureData* tex)
     {
         // Update selected blocks. We only ever write to textures regions which have never been used before!
         // This backend choose to use tex->Updates[] but you can use tex->UpdateRect to upload a single region.
-        MetalTexture* backend_tex = (__bridge MetalTexture*)(tex->BackendUserData);
+        Metal4Texture* backend_tex = (__bridge Metal4Texture*)(tex->BackendUserData);
         for (ImTextureRect& r : tex->Updates)
         {
             [backend_tex.metalTexture replaceRegion:MTLRegionMake2D((NSUInteger)r.x, (NSUInteger)r.y, (NSUInteger)r.w, (NSUInteger)r.h)
@@ -390,14 +425,15 @@ bool ImGui_ImplMetal4_CreateDeviceObjects(id<MTLDevice> device)
 {
     ImGui_ImplMetal4_Data* bd = ImGui_ImplMetal4_GetBackendData();
 
-    MTLResidencySetDescriptor* residencySetDescriptor = [[MTLResidencySetDescriptor alloc] init];
-    residencySetDescriptor.initialCapacity = 1000;
-
     NSError* error = nil;
-    bd->SharedMetalContext.residencySet = [device newResidencySetWithDescriptor:residencySetDescriptor error:&error];
-    IM_ASSERT(bd->SharedMetalContext.residencySet != nil && error == nil);
-
-    [bd->SharedMetalContext.commandQueue addResidencySet:bd->SharedMetalContext.residencySet];
+    if (bd->SharedMetalContext.residencySet == nil)
+    {
+        MTLResidencySetDescriptor* residencySetDescriptor = [[MTLResidencySetDescriptor alloc] init];
+        residencySetDescriptor.initialCapacity = 1000;
+        bd->SharedMetalContext.residencySet = [device newResidencySetWithDescriptor:residencySetDescriptor error:&error];
+        IM_ASSERT(bd->SharedMetalContext.residencySet != nil && error == nil);
+        [bd->SharedMetalContext.commandQueue addResidencySet:bd->SharedMetalContext.residencySet];
+    }
 
     MTLDepthStencilDescriptor* depthStencilDescriptor = [[MTLDepthStencilDescriptor alloc] init];
     depthStencilDescriptor.depthWriteEnabled = NO;
@@ -470,14 +506,19 @@ bool ImGui_ImplMetal4_Init(id<MTLDevice> device, id<MTL4CommandQueue> commandQue
     platform_io.DrawCallback_SetSamplerLinear = ImGui_ImplMetal4_DrawCallback_SetSamplerLinear;
     platform_io.DrawCallback_SetSamplerNearest = ImGui_ImplMetal4_DrawCallback_SetSamplerNearest;
 
-    bd->SharedMetalContext = [[MetalContext alloc] init];
+    bd->SharedMetalContext = [[Metal4Context alloc] init];
     bd->SharedMetalContext.device = device;
     bd->SharedMetalContext.commandQueue = commandQueue;
     bd->SharedMetalContext.framesInFlight = (NSUInteger)framesInFlight;
-    NSMutableArray<NSMutableArray<MetalBuffer*>*>* bufferCaches = [NSMutableArray array];
-    for (NSUInteger i = 0; i < framesInFlight; i++)
+    NSMutableArray<NSMutableArray<Metal4Buffer*>*>* bufferCaches = [NSMutableArray array];
+    NSMutableArray<NSMutableArray<Metal4Buffer*>*>* buffersInFlight = [NSMutableArray array];
+    for (NSUInteger i = 0; i < (NSUInteger)framesInFlight; i++)
+    {
         [bufferCaches addObject:[NSMutableArray array]];
+        [buffersInFlight addObject:[NSMutableArray array]];
+    }
     bd->SharedMetalContext.bufferCaches = bufferCaches;
+    bd->SharedMetalContext.buffersInFlight = buffersInFlight;
     return true;
 }
 
@@ -490,6 +531,8 @@ void ImGui_ImplMetal4_Shutdown()
     ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
 
     ImGui_ImplMetal4_DestroyDeviceObjects();
+    if (bd->SharedMetalContext.residencySet != nil)
+        [bd->SharedMetalContext.commandQueue removeResidencySet:bd->SharedMetalContext.residencySet];
     ImGui_ImplMetal4_DestroyBackendData();
 
     io.BackendRendererName = nullptr;
@@ -498,7 +541,7 @@ void ImGui_ImplMetal4_Shutdown()
     platform_io.ClearRendererHandlers();
 }
 
-@implementation MetalBuffer
+@implementation Metal4Buffer
 - (instancetype)initWithBuffer:(id<MTLBuffer>)buffer
 {
     if ((self = [super init]))
@@ -510,26 +553,36 @@ void ImGui_ImplMetal4_Shutdown()
 }
 @end
 
-#pragma mark - FramebufferDescriptor implementation
+#pragma mark - Metal4FramebufferDescriptor implementation
 
-@implementation FramebufferDescriptor
+@implementation Metal4FramebufferDescriptor
+{
+    MTLPixelFormat _colorPixelFormats[IMGUI_IMPL_METAL_MAX_COLOR_ATTACHMENTS];
+}
+
 - (instancetype)initWithRenderPassDescriptor:(MTL4RenderPassDescriptor*)renderPassDescriptor
 {
     if ((self = [super init]))
     {
         _sampleCount = renderPassDescriptor.colorAttachments[0].texture.sampleCount;
-        _colorPixelFormat = renderPassDescriptor.colorAttachments[0].texture.pixelFormat;
+        for (NSUInteger n = 0; n < IMGUI_IMPL_METAL_MAX_COLOR_ATTACHMENTS; n++)
+            _colorPixelFormats[n] = renderPassDescriptor.colorAttachments[n].texture.pixelFormat;
         _depthPixelFormat = renderPassDescriptor.depthAttachment.texture.pixelFormat;
         _stencilPixelFormat = renderPassDescriptor.stencilAttachment.texture.pixelFormat;
     }
     return self;
 }
 
+- (MTLPixelFormat)colorPixelFormatAtIndex:(NSUInteger)index
+{
+    return _colorPixelFormats[index];
+}
+
 - (nonnull id)copyWithZone:(nullable NSZone*)zone
 {
-    FramebufferDescriptor* copy = [[FramebufferDescriptor allocWithZone:zone] init];
+    Metal4FramebufferDescriptor* copy = [[Metal4FramebufferDescriptor allocWithZone:zone] init];
     copy.sampleCount = self.sampleCount;
-    copy.colorPixelFormat = self.colorPixelFormat;
+    memcpy(copy->_colorPixelFormats, _colorPixelFormats, sizeof(_colorPixelFormats));
     copy.depthPixelFormat = self.depthPixelFormat;
     copy.stencilPixelFormat = self.stencilPixelFormat;
     return copy;
@@ -538,29 +591,31 @@ void ImGui_ImplMetal4_Shutdown()
 - (NSUInteger)hash
 {
     NSUInteger sc = _sampleCount & 0x3;
-    NSUInteger cf = _colorPixelFormat & 0x3FF;
+    NSUInteger cf = _colorPixelFormats[0] & 0x3FF;
     NSUInteger df = _depthPixelFormat & 0x3FF;
     NSUInteger sf = _stencilPixelFormat & 0x3FF;
     NSUInteger hash = (sf << 22) | (df << 12) | (cf << 2) | sc;
+    for (NSUInteger n = 1; n < IMGUI_IMPL_METAL_MAX_COLOR_ATTACHMENTS; n++)
+        hash = hash * 31 + _colorPixelFormats[n];
     return hash;
 }
 
 - (BOOL)isEqual:(id)object
 {
-    FramebufferDescriptor* other = object;
-    if (![other isKindOfClass:[FramebufferDescriptor class]])
+    Metal4FramebufferDescriptor* other = object;
+    if (![other isKindOfClass:[Metal4FramebufferDescriptor class]])
         return NO;
     return other.sampleCount == self.sampleCount      &&
-    other.colorPixelFormat   == self.colorPixelFormat &&
+    memcmp(other->_colorPixelFormats, _colorPixelFormats, sizeof(_colorPixelFormats)) == 0 &&
     other.depthPixelFormat   == self.depthPixelFormat &&
     other.stencilPixelFormat == self.stencilPixelFormat;
 }
 
 @end
 
-#pragma mark - MetalTexture implementation
+#pragma mark - Metal4Texture implementation
 
-@implementation MetalTexture
+@implementation Metal4Texture
 - (instancetype)initWithTexture:(id<MTLTexture>)metalTexture
 {
     if ((self = [super init]))
@@ -570,9 +625,9 @@ void ImGui_ImplMetal4_Shutdown()
 
 @end
 
-#pragma mark - MetalContext implementation
+#pragma mark - Metal4Context implementation
 
-@implementation MetalContext
+@implementation Metal4Context
 - (instancetype)init
 {
     if ((self = [super init]))
@@ -599,20 +654,20 @@ void ImGui_ImplMetal4_Shutdown()
     return self.constantBufferContentsArray[self.currentFrameSlot];
 }
 
-- (MetalBuffer*)dequeueReusableBufferOfLength:(NSUInteger)length device:(id<MTLDevice>)device
+- (Metal4Buffer*)dequeueReusableBufferOfLength:(NSUInteger)length device:(id<MTLDevice>)device
 {
     double now = GetMachAbsoluteTimeInSeconds();
-    NSMutableArray<MetalBuffer*>* slotCache = self.bufferCaches[self.currentFrameSlot];
+    NSMutableArray<Metal4Buffer*>* slotCache = self.bufferCaches[self.currentFrameSlot];
 
     @synchronized(self.bufferCacheLock)
     {
         // Purge old buffers that haven't been useful for a while
         if (now - self.lastBufferCachePurge > 1.0)
         {
-            for (NSMutableArray<MetalBuffer*>* cache in self.bufferCaches)
+            for (NSMutableArray<Metal4Buffer*>* cache in self.bufferCaches)
             {
                 NSMutableArray* survivors = [NSMutableArray array];
-                for (MetalBuffer* candidate in cache)
+                for (Metal4Buffer* candidate in cache)
                     if (candidate.lastReuseTime > self.lastBufferCachePurge)
                         [survivors addObject:candidate];
                 [cache setArray:survivors];
@@ -621,8 +676,8 @@ void ImGui_ImplMetal4_Shutdown()
         }
 
         // See if we have a buffer we can reuse, from this frame-in-flight slot's own cache
-        MetalBuffer* bestCandidate = nil;
-        for (MetalBuffer* candidate in slotCache)
+        Metal4Buffer* bestCandidate = nil;
+        for (Metal4Buffer* candidate in slotCache)
             if (candidate.buffer.length >= length && (bestCandidate == nil || bestCandidate.lastReuseTime > candidate.lastReuseTime))
                 bestCandidate = candidate;
 
@@ -637,7 +692,7 @@ void ImGui_ImplMetal4_Shutdown()
     // No luck; make a new buffer
     id<MTLBuffer> backing = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
     [self.residencySet addAllocation:backing];
-    return [[MetalBuffer alloc] initWithBuffer:backing];
+    return [[Metal4Buffer alloc] initWithBuffer:backing];
 }
 
 const char* shaderCode = R"(
@@ -679,7 +734,7 @@ fragment half4 fragment_main(VertexOut in [[stage_in]],
 }
 )";
 
-- (id<MTLRenderPipelineState>)renderPipelineStateForFramebufferDescriptor:(FramebufferDescriptor*)descriptor device:(id<MTLDevice>)device
+- (id<MTLRenderPipelineState>)renderPipelineStateForFramebufferDescriptor:(Metal4FramebufferDescriptor*)descriptor device:(id<MTLDevice>)device
 {
     NSError* error = nil;
 
@@ -718,7 +773,7 @@ fragment half4 fragment_main(VertexOut in [[stage_in]],
     pipelineDescriptor.fragmentFunction = fragmentFunction;
     pipelineDescriptor.vertexDescriptor = vertexDescriptor;
     pipelineDescriptor.rasterSampleCount = self.framebufferDescriptor.sampleCount;
-    pipelineDescriptor.colorAttachments[0].pixelFormat = self.framebufferDescriptor.colorPixelFormat;
+    pipelineDescriptor.colorAttachments[0].pixelFormat = [self.framebufferDescriptor colorPixelFormatAtIndex:0];
     pipelineDescriptor.colorAttachments[0].blendingEnabled = YES;
     pipelineDescriptor.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
     pipelineDescriptor.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -726,6 +781,11 @@ fragment half4 fragment_main(VertexOut in [[stage_in]],
     pipelineDescriptor.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
     pipelineDescriptor.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
     pipelineDescriptor.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    for (NSUInteger n = 1; n < IMGUI_IMPL_METAL_MAX_COLOR_ATTACHMENTS; n++) // Don't write to other color attachments, if any.
+    {
+        pipelineDescriptor.colorAttachments[n].pixelFormat = [self.framebufferDescriptor colorPixelFormatAtIndex:n];
+        pipelineDescriptor.colorAttachments[n].writeMask = MTLColorWriteMaskNone;
+    }
     pipelineDescriptor.depthAttachmentPixelFormat = self.framebufferDescriptor.depthPixelFormat;
     pipelineDescriptor.stencilAttachmentPixelFormat = self.framebufferDescriptor.stencilPixelFormat;
 
